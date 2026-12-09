@@ -1,7 +1,12 @@
 # Builds, signs and uploads the BtwnFlghts iOS app to App Store Connect.
-# Signing is automatic via an App Store Connect API key (Admin) — Xcode
-# creates/renews the distribution certificate and provisioning profile
-# itself with -allowProvisioningUpdates. No .p12 or profile files needed.
+# The archive is built UNSIGNED and signing happens at export: automatic
+# signing at archive time tries to create an iOS Development provisioning
+# profile, which fails when the team has no registered devices ("Your team
+# has no devices from which to generate a provisioning profile" — run #1,
+# 2026-12-09). Export with signingStyle=automatic + -allowProvisioningUpdates
+# creates the App Store distribution certificate/profile instead, which
+# needs no devices. Signing uses an App Store Connect API key (Admin).
+# No .p12 or profile files needed.
 #
 # Required repository secrets:
 #   ASC_KEY_ID      e.g. 53QJ2R8YNQ
@@ -35,21 +40,14 @@ jobs:
         run: |
           mkdir -p ~/.appstoreconnect/private_keys
           echo "$ASC_API_KEY_B64" | base64 --decode > ~/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8
-      - name: Archive (signed)
-        env:
-          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
-          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      - name: Archive (unsigned)
         run: |
           xcodebuild -project ios/App/App.xcodeproj -scheme App \
             -configuration Release \
             -destination 'generic/platform=iOS' \
             -archivePath "$RUNNER_TEMP/App.xcarchive" \
-            DEVELOPMENT_TEAM=SR59T7YGT5 \
             CURRENT_PROJECT_VERSION=${{ github.run_number }} \
-            -allowProvisioningUpdates \
-            -authenticationKeyPath ~/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8 \
-            -authenticationKeyID "$ASC_KEY_ID" \
-            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            CODE_SIGNING_ALLOWED=NO \
             archive
       - name: Export .ipa
         env:
