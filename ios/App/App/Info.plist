@@ -66,5 +66,13 @@
 	</array>
 	<key>UIViewControllerBasedStatusBarAppearance</key>
 	<true/>
+	<key>NSCameraUsageDescription</key>
+	<string>BtwnFlghts uses the camera so you can take a profile photo or add photos to your reviews.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>BtwnFlghts accesses your photos so you can choose a profile photo or add photos to your reviews.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>BtwnFlghts uses your location to show where you are on the map and to find hotels, restaurants and attractions near you.</string>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 </dict>
 </plist>
