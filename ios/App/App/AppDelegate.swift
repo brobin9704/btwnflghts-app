@@ -45,10 +45,10 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     // Native push: forward the APNs registration result to the Capacitor
     // PushNotifications plugin, which listens for these notifications.
     func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
-        NotificationCenter.default.post(name: .didRegisterForRemoteNotificationsWithDeviceToken, object: deviceToken)
+        NotificationCenter.default.post(name: .capacitorDidRegisterForRemoteNotifications, object: deviceToken)
     }
 
     func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
-        NotificationCenter.default.post(name: .didFailToRegisterForRemoteNotificationsWithDeviceToken, object: error)
+        NotificationCenter.default.post(name: .capacitorDidFailToRegisterForRemoteNotifications, object: error)
     }
 }
