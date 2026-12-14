@@ -10,5 +10,7 @@
 		"url": "https://btwnflghts.com"
 	},
 	"webDir": "www",
-	"packageClassList": []
+	"packageClassList": [
+		"PushNotificationsPlugin"
+	]
 }

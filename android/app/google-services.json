@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "128970681066",
+    "project_id": "btwnflghts-e7d7e",
+    "storage_bucket": "btwnflghts-e7d7e.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:128970681066:android:56c980d16b90c7df454593",
+        "android_client_info": {
+          "package_name": "com.btwnflghts.app"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyADsxHpN37J3tNnp8ECqRlXB0Y1Wc8KR2w"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
