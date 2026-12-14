@@ -72,6 +72,8 @@
 	<string>BtwnFlghts accesses your photos so you can choose a profile photo or add photos to your reviews.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>BtwnFlghts uses your location to show where you are on the map and to find hotels, restaurants and attractions near you.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>BtwnFlghts uses Face ID to unlock the app on this device.</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 </dict>

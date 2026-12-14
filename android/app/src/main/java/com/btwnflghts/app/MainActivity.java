@@ -1,5 +1,201 @@
 package com.btwnflghts.app;
 
+import android.graphics.Color;
+import android.os.Build;
+import android.os.Bundle;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+
+import androidx.annotation.NonNull;
+import androidx.biometric.BiometricManager;
+import androidx.biometric.BiometricPrompt;
+import androidx.core.content.ContextCompat;
+
 import com.getcapacitor.BridgeActivity;
 
-public class MainActivity extends BridgeActivity {}
+import java.util.concurrent.Executor;
+
+/**
+ * BridgeActivity plus a biometric app lock.
+ *
+ * The site session lasts 30 days, so this lock guards it: on a cold start,
+ * and after the app has spent a minute in the background, the member unlocks
+ * with fingerprint/face (or the device PIN/pattern/password) before the
+ * pages underneath can be seen or touched. Devices with no biometrics and
+ * no screen lock enrolled are never locked — there would be no way back in.
+ * "Use password instead" ends the site session and drops the member at the
+ * normal login form.
+ */
+public class MainActivity extends BridgeActivity {
+
+    private static final long RELOCK_AFTER_MS = 60_000L;
+
+    private LinearLayout lockOverlay;
+    private long backgroundedAt = 0L;
+    private boolean firstResume = true;
+    private boolean promptShowing = false;
+
+    @Override
+    public void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        buildLockOverlay();
+    }
+
+    private boolean authenticationAvailable() {
+        int result = BiometricManager.from(this).canAuthenticate(
+                BiometricManager.Authenticators.BIOMETRIC_STRONG
+                        | BiometricManager.Authenticators.DEVICE_CREDENTIAL);
+        return result == BiometricManager.BIOMETRIC_SUCCESS;
+    }
+
+    private void buildLockOverlay() {
+        lockOverlay = new LinearLayout(this);
+        lockOverlay.setOrientation(LinearLayout.VERTICAL);
+        lockOverlay.setGravity(android.view.Gravity.CENTER);
+        lockOverlay.setBackgroundColor(Color.rgb(4, 24, 46)); // the app's dark blue
+        lockOverlay.setVisibility(View.GONE);
+        int pad = (int) (32 * getResources().getDisplayMetrics().density);
+        lockOverlay.setPadding(pad, pad, pad, pad);
+
+        TextView title = new TextView(this);
+        title.setText("BtwnFlghts");
+        title.setTextColor(Color.WHITE);
+        title.setTextSize(28);
+        title.setTypeface(title.getTypeface(), android.graphics.Typeface.BOLD);
+        title.setGravity(android.view.Gravity.CENTER);
+        lockOverlay.addView(title);
+
+        TextView subtitle = new TextView(this);
+        subtitle.setText("Locked");
+        subtitle.setTextColor(Color.argb(179, 255, 255, 255));
+        subtitle.setTextSize(16);
+        subtitle.setGravity(android.view.Gravity.CENTER);
+        lockOverlay.addView(subtitle);
+
+        Button unlock = new Button(this);
+        unlock.setText("Unlock");
+        unlock.setTextColor(Color.WHITE);
+        unlock.setBackgroundColor(Color.rgb(2, 132, 199));
+        unlock.setOnClickListener(v -> authenticate());
+        LinearLayout.LayoutParams unlockParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        unlockParams.topMargin = (int) (30 * getResources().getDisplayMetrics().density);
+        unlock.setLayoutParams(unlockParams);
+        lockOverlay.addView(unlock);
+
+        Button password = new Button(this);
+        password.setText("Use password instead");
+        password.setTextColor(Color.rgb(125, 211, 252));
+        password.setBackgroundColor(Color.TRANSPARENT);
+        password.setOnClickListener(v -> usePasswordInstead());
+        lockOverlay.addView(password);
+
+        addContentView(lockOverlay, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
+    private void showOverlay() {
+        if (lockOverlay != null) {
+            lockOverlay.setVisibility(View.VISIBLE);
+            lockOverlay.bringToFront();
+        }
+    }
+
+    private void hideOverlay() {
+        if (lockOverlay != null) {
+            lockOverlay.setVisibility(View.GONE);
+        }
+    }
+
+    @Override
+    public void onPause() {
+        super.onPause();
+        backgroundedAt = System.currentTimeMillis();
+        // Cover the content right away so the recents snapshot and the
+        // screen behind the unlock prompt never show the member's pages.
+        if (authenticationAvailable()) {
+            showOverlay();
+        }
+    }
+
+    @Override
+    public void onResume() {
+        super.onResume();
+        boolean coldStart = firstResume;
+        firstResume = false;
+        long awayMs = backgroundedAt == 0L ? 0L : System.currentTimeMillis() - backgroundedAt;
+        backgroundedAt = 0L;
+        if (!authenticationAvailable()) {
+            hideOverlay();
+            return;
+        }
+        if (coldStart || awayMs >= RELOCK_AFTER_MS) {
+            showOverlay();
+            authenticate();
+        } else {
+            // Short trip away: the cover was only for privacy.
+            hideOverlay();
+        }
+    }
+
+    private void authenticate() {
+        if (promptShowing) {
+            return;
+        }
+        Executor executor = ContextCompat.getMainExecutor(this);
+        BiometricPrompt prompt = new BiometricPrompt(this, executor,
+                new BiometricPrompt.AuthenticationCallback() {
+                    @Override
+                    public void onAuthenticationSucceeded(@NonNull BiometricPrompt.AuthenticationResult result) {
+                        super.onAuthenticationSucceeded(result);
+                        promptShowing = false;
+                        hideOverlay();
+                    }
+
+                    @Override
+                    public void onAuthenticationError(int errorCode, @NonNull CharSequence errString) {
+                        super.onAuthenticationError(errorCode, errString);
+                        promptShowing = false;
+                        if (errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON) {
+                            usePasswordInstead();
+                        }
+                        // Any other error (cancel, lockout): the lock screen
+                        // stays up; its Unlock button tries again.
+                    }
+
+                    @Override
+                    public void onAuthenticationFailed() {
+                        super.onAuthenticationFailed();
+                        // A single failed attempt: the system prompt stays
+                        // open and keeps listening.
+                    }
+                });
+
+        BiometricPrompt.PromptInfo.Builder info = new BiometricPrompt.PromptInfo.Builder()
+                .setTitle("Unlock BtwnFlghts")
+                .setSubtitle("Use biometrics or your device lock to continue");
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            info.setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG
+                    | BiometricManager.Authenticators.DEVICE_CREDENTIAL);
+        } else {
+            // Before API 30 the combined authenticators flag is not allowed;
+            // biometrics with a negative button that falls back to the site
+            // password instead.
+            info.setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG);
+            info.setNegativeButtonText("Use password instead");
+        }
+        promptShowing = true;
+        prompt.authenticate(info.build());
+    }
+
+    private void usePasswordInstead() {
+        hideOverlay();
+        // End the site session so the member lands on the login form.
+        if (getBridge() != null && getBridge().getWebView() != null) {
+            getBridge().getWebView().loadUrl("https://btwnflghts.com/logout");
+        }
+    }
+}
