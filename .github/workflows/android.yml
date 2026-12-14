@@ -40,6 +40,8 @@ jobs:
   release-aab:
     name: Build signed release AAB
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     # NOTE: secrets cannot be tested in a job-level `if:` — GitHub rejects
     # the whole workflow file ("Unrecognized named-value: 'secrets'").
     # Hoist the presence test into job env (secrets are allowed there)
@@ -80,3 +82,9 @@ jobs:
         with:
           name: btwnflghts-release-aab
           path: android/app/build/outputs/bundle/release/app-release.aab
+      - name: Publish AAB as a release asset
+      if: env.HAS_KEYSTORE == 'true'
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload aab-latest android/app/build/outputs/bundle/release/app-release.aab --clobber || gh release create aab-latest android/app/build/outputs/bundle/release/app-release.aab --title "Latest signed AAB" --notes "Signed release AAB built by the Android workflow, published as an asset so it can be fetched directly for Play Console upload."
