@@ -15,6 +15,10 @@ import androidx.biometric.BiometricPrompt;
 import androidx.core.content.ContextCompat;
 
 import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.WebViewListener;
+
+import android.content.SharedPreferences;
+import android.webkit.WebView;
 
 import java.util.concurrent.Executor;
 
@@ -38,10 +42,52 @@ public class MainActivity extends BridgeActivity {
     private boolean firstResume = true;
     private boolean promptShowing = false;
 
+    // Whether the member is signed in, as last seen in the WebView. The
+    // lock only applies to signed-in members: a first-ever open, and any
+    // open while signed out, goes straight to the site with no prompt.
+    private static final String PREFS_NAME = "btwnflghts_lock";
+    private static final String PREF_HAS_SESSION = "hasSession";
+
+    private boolean hasSession() {
+        return getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(PREF_HAS_SESSION, false);
+    }
+
+    private void setHasSession(boolean value) {
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putBoolean(PREF_HAS_SESSION, value).apply();
+    }
+
     @Override
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         buildLockOverlay();
+        // Every finished page load is a chance to re-check whether the
+        // member is signed in (a login or a logout both load a new page).
+        if (getBridge() != null) {
+            getBridge().addWebViewListener(new WebViewListener() {
+                @Override
+                public void onPageLoaded(WebView webView) {
+                    refreshSessionFlag();
+                }
+            });
+        }
+    }
+
+    // Signed-in pages carry the Menu button; the login form carries the
+    // Log in button. Anything else (public pages) leaves the flag as is.
+    private void refreshSessionFlag() {
+        if (getBridge() == null || getBridge().getWebView() == null) {
+            return;
+        }
+        getBridge().getWebView().evaluateJavascript(
+                "(function(){ if (document.querySelector('#menu_btn')) return 'in'; "
+                        + "if (document.querySelector('#login_btn')) return 'out'; return ''; })()",
+                value -> {
+                    if ("\"in\"".equals(value)) {
+                        setHasSession(true);
+                    } else if ("\"out\"".equals(value)) {
+                        setHasSession(false);
+                    }
+                });
     }
 
     private boolean authenticationAvailable() {
@@ -116,7 +162,7 @@ public class MainActivity extends BridgeActivity {
         backgroundedAt = System.currentTimeMillis();
         // Cover the content right away so the recents snapshot and the
         // screen behind the unlock prompt never show the member's pages.
-        if (authenticationAvailable()) {
+        if (hasSession() && authenticationAvailable()) {
             showOverlay();
         }
     }
@@ -128,7 +174,7 @@ public class MainActivity extends BridgeActivity {
         firstResume = false;
         long awayMs = backgroundedAt == 0L ? 0L : System.currentTimeMillis() - backgroundedAt;
         backgroundedAt = 0L;
-        if (!authenticationAvailable()) {
+        if (!hasSession() || !authenticationAvailable()) {
             hideOverlay();
             return;
         }
@@ -192,6 +238,7 @@ public class MainActivity extends BridgeActivity {
     }
 
     private void usePasswordInstead() {
+        setHasSession(false);
         hideOverlay();
         // End the site session so the member lands on the login form.
         if (getBridge() != null && getBridge().getWebView() != null) {

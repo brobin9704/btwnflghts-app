@@ -11,17 +11,23 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         guard let windowScene = scene as? UIWindowScene else { return }
 
         window = UIWindow(windowScene: windowScene)
-        window?.rootViewController = CAPBridgeViewController()
+        let bridgeVC = CAPBridgeViewController()
+        window?.rootViewController = bridgeVC
         window?.makeKeyAndVisible()
+        AppLock.shared.bridgeViewController = bridgeVC
+        AppLock.shared.startWatchingPages()
 
         SceneDelegateProxy.shared.scene(scene, willConnectTo: session, options: connectionOptions)
     }
 
     func sceneDidEnterBackground(_ scene: UIScene) {
         backgroundedAt = Date()
-        // Cover the content right away so the app-switcher snapshot and the
-        // screen behind the unlock prompt never show the member's pages.
-        AppLock.shared.cover(in: scene)
+        // Refresh the signed-in flag from the page that's open, then cover
+        // the content so the app-switcher snapshot and the screen behind
+        // the unlock prompt never show the member's pages.
+        AppLock.shared.refreshSessionFlag {
+            AppLock.shared.cover(in: scene)
+        }
     }
 
     func sceneDidBecomeActive(_ scene: UIScene) {
@@ -29,7 +35,6 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         hasActivatedOnce = true
         let awayLongEnough = backgroundedAt.map { Date().timeIntervalSince($0) >= 60 } ?? false
         backgroundedAt = nil
-        AppLock.shared.bridgeViewController = window?.rootViewController as? CAPBridgeViewController
         if coldStart || awayLongEnough {
             AppLock.shared.lock(in: scene)
         } else {
@@ -63,19 +68,61 @@ final class AppLock {
     weak var bridgeViewController: CAPBridgeViewController?
     private var lockWindow: UIWindow?
     private var authenticating = false
+    private var urlObservation: NSKeyValueObservation?
+
+    /// Whether the member is signed in, as last seen in the WebView. The
+    /// lock only applies to signed-in members: a first-ever open, and any
+    /// open while signed out, goes straight to the site with no prompt.
+    private let sessionKey = "btwnflghts.hasSession"
+    var hasSession: Bool {
+        get { UserDefaults.standard.bool(forKey: sessionKey) }
+        set { UserDefaults.standard.set(newValue, forKey: sessionKey) }
+    }
 
     private func authenticationAvailable() -> Bool {
         var error: NSError?
         return LAContext().canEvaluatePolicy(.deviceOwnerAuthentication, error: &error)
     }
 
+    private func shouldLock() -> Bool {
+        return hasSession && authenticationAvailable()
+    }
+
+    /// Watch the WebView's URL: every navigation is a chance to re-check
+    /// whether the member is signed in (a login or a logout both navigate).
+    func startWatchingPages() {
+        guard urlObservation == nil, let webView = bridgeViewController?.bridge?.webView else { return }
+        urlObservation = webView.observe(\.url, options: [.new]) { [weak self] _, _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                self?.refreshSessionFlag()
+            }
+        }
+    }
+
+    /// Signed-in pages carry the Menu button; the login form carries the
+    /// Log in button. Anything else (public pages) leaves the flag as is.
+    func refreshSessionFlag(completion: (() -> Void)? = nil) {
+        guard let webView = bridgeViewController?.bridge?.webView else {
+            completion?()
+            return
+        }
+        let script = "(function(){ if (document.querySelector('#menu_btn')) return 'in'; if (document.querySelector('#login_btn')) return 'out'; return ''; })()"
+        webView.evaluateJavaScript(script) { [weak self] result, _ in
+            if let state = result as? String {
+                if state == "in" { self?.hasSession = true }
+                if state == "out" { self?.hasSession = false }
+            }
+            completion?()
+        }
+    }
+
     func cover(in scene: UIScene) {
-        guard authenticationAvailable() else { return }
+        guard shouldLock() else { return }
         showLockWindow(in: scene)
     }
 
     func lock(in scene: UIScene) {
-        guard authenticationAvailable() else {
+        guard shouldLock() else {
             removeCover()
             return
         }
@@ -118,6 +165,7 @@ final class AppLock {
     }
 
     private func usePasswordInstead() {
+        hasSession = false
         removeCover()
         // End the site session so the member lands on the login form.
         if let webView = bridgeViewController?.bridge?.webView,
