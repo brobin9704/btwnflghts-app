@@ -41,4 +41,7 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <!-- Voice messages in chat: Capacitor's WebChromeClient requests this
+         at runtime when the page calls getUserMedia for audio. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
 </manifest>

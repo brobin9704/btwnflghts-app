@@ -68,6 +68,8 @@
 	<true/>
 	<key>NSCameraUsageDescription</key>
 	<string>BtwnFlghts uses the camera so you can take a profile photo or add photos to your reviews.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>BtwnFlghts uses the microphone only when you record a voice message in a chat.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>BtwnFlghts accesses your photos so you can choose a profile photo or add photos to your reviews.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
