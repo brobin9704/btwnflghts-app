@@ -44,4 +44,5 @@
     <!-- Voice messages in chat: Capacitor's WebChromeClient requests this
          at runtime when the page calls getUserMedia for audio. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
 </manifest>
