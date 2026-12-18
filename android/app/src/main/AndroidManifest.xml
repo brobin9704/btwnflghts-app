@@ -7,6 +7,13 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/AppTheme">
+        <!-- Heads-up (pop-up) push banners: FCM system-displayed notifications
+             use this channel. The channel is created at IMPORTANCE_HIGH by the
+             site's NATIVE_PUSH_JS (PushNotifications.createChannel, id
+             "btwnflghts_alerts") and targeted by the server's FCM sends. -->
+        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_channel_id"
+            android:value="btwnflghts_alerts" />
         <activity
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode|navigation|density"
             android:name=".MainActivity"

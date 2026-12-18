@@ -35,6 +35,14 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         hasActivatedOnce = true
         let awayLongEnough = backgroundedAt.map { Date().timeIntervalSince($0) >= 60 } ?? false
         backgroundedAt = nil
+        if AppLock.shared.lockEngaged {
+            // A lock is in force — most likely the Face ID prompt was
+            // just dismissed without success: the prompt resigns and
+            // reactivates the scene, and becoming active again must not
+            // lift the cover. The lock screen stays up; its Unlock
+            // button tries again.
+            return
+        }
         if coldStart || awayLongEnough {
             AppLock.shared.lock(in: scene)
         } else {
@@ -68,6 +76,13 @@ final class AppLock {
     weak var bridgeViewController: CAPBridgeViewController?
     private var lockWindow: UIWindow?
     private var authenticating = false
+    /// True while a real lock is in force: the cover may then be lifted
+    /// only by a successful authentication or by "Use password instead".
+    /// The Face ID prompt's resign/reactivate round trip looks exactly
+    /// like a short trip away — without this flag, sceneDidBecomeActive
+    /// lifted the cover and let a cancelled prompt straight into the
+    /// app (the cancel bypass, 2026-12-17).
+    private(set) var lockEngaged = false
     private var urlObservation: NSKeyValueObservation?
 
     /// Whether the member is signed in, as last seen in the WebView. The
@@ -123,9 +138,11 @@ final class AppLock {
 
     func lock(in scene: UIScene) {
         guard shouldLock() else {
+            lockEngaged = false
             removeCover()
             return
         }
+        lockEngaged = true
         showLockWindow(in: scene)
         authenticate()
     }
@@ -156,15 +173,18 @@ final class AppLock {
             DispatchQueue.main.async {
                 self?.authenticating = false
                 if success {
+                    self?.lockEngaged = false
                     self?.removeCover()
                 }
-                // Failure or cancel: the lock screen stays up; its Unlock
-                // button tries again.
+                // Failure or cancel: the lock screen stays up (and
+                // lockEngaged stays set, so reactivating the scene can't
+                // lift it); its Unlock button tries again.
             }
         }
     }
 
     private func usePasswordInstead() {
+        lockEngaged = false
         hasSession = false
         removeCover()
         // End the site session so the member lands on the login form.

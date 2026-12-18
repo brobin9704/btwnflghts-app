@@ -41,6 +41,14 @@ public class MainActivity extends BridgeActivity {
     private long backgroundedAt = 0L;
     private boolean firstResume = true;
     private boolean promptShowing = false;
+    // True while a real lock is in force: the overlay may then be lifted
+    // only by a successful authentication or by "Use password instead".
+    // Showing the system biometric prompt pauses and resumes this
+    // activity, and that round trip looks exactly like a short trip
+    // away — without this flag, onResume's short-trip branch hid the
+    // overlay and let a cancelled prompt straight into the app (the
+    // cancel bypass Bobby hit on 2026-12-17).
+    private boolean lockEngaged = false;
 
     // Whether the member is signed in, as last seen in the WebView. The
     // lock only applies to signed-in members: a first-ever open, and any
@@ -175,10 +183,20 @@ public class MainActivity extends BridgeActivity {
         long awayMs = backgroundedAt == 0L ? 0L : System.currentTimeMillis() - backgroundedAt;
         backgroundedAt = 0L;
         if (!hasSession() || !authenticationAvailable()) {
+            lockEngaged = false;
             hideOverlay();
             return;
         }
+        if (lockEngaged) {
+            // A lock is in force — most likely the biometric prompt was
+            // just dismissed without success: its pause/resume round
+            // trip must not count as a short trip away. The lock screen
+            // stays up; its Unlock button tries again.
+            showOverlay();
+            return;
+        }
         if (coldStart || awayMs >= RELOCK_AFTER_MS) {
+            lockEngaged = true;
             showOverlay();
             authenticate();
         } else {
@@ -198,6 +216,7 @@ public class MainActivity extends BridgeActivity {
                     public void onAuthenticationSucceeded(@NonNull BiometricPrompt.AuthenticationResult result) {
                         super.onAuthenticationSucceeded(result);
                         promptShowing = false;
+                        lockEngaged = false;
                         hideOverlay();
                     }
 
@@ -238,6 +257,7 @@ public class MainActivity extends BridgeActivity {
     }
 
     private void usePasswordInstead() {
+        lockEngaged = false;
         setHasSession(false);
         hideOverlay();
         // End the site session so the member lands on the login form.
