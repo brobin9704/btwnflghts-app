@@ -68,6 +68,13 @@ public class MainActivity extends BridgeActivity {
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         buildLockOverlay();
+        // Let the site's Web Audio chimes play without a first tap on the
+        // current screen: by default the WebView gesture-locks audio per
+        // page load, so a foreground push's chime stayed silent until the
+        // member happened to tap (diagnosed 2026-12-21).
+        if (getBridge() != null && getBridge().getWebView() != null) {
+            getBridge().getWebView().getSettings().setMediaPlaybackRequiresUserGesture(false);
+        }
         // Every finished page load is a chance to re-check whether the
         // member is signed in (a login or a logout both load a new page).
         if (getBridge() != null) {
