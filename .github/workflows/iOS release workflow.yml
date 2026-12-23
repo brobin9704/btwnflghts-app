@@ -14,6 +14,12 @@
 #   ASC_API_KEY_B64 base64 of the AuthKey_<id>.p8 file contents
 #
 # The build number is the workflow run number, so every upload increases.
+#
+# The entitlement-gate step (added 2026-12-22 for build 11) inspects the
+# EXPORTED IPA before upload and fails the run if the app binary's own
+# entitlements lack aps-environment=production. Build 10's App Store
+# profile provably contained aps-environment, yet push registration
+# failed on-device; the binary blob is the link this gate verifies.
 name: iOS Release
 
 on:
@@ -80,6 +86,28 @@ jobs:
             -authenticationKeyPath ~/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8 \
             -authenticationKeyID "$ASC_KEY_ID" \
             -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+      - name: Verify aps-environment in exported IPA (entitlement gate)
+        run: |
+          set -euo pipefail
+          GATE_DIR="$RUNNER_TEMP/gate"
+          mkdir -p "$GATE_DIR"
+          unzip -q "$RUNNER_TEMP/export/App.ipa" -d "$GATE_DIR/ipa"
+          APP_PATH=$(echo "$GATE_DIR"/ipa/Payload/*.app)
+          echo "App bundle: $APP_PATH"
+          echo "===== Build identity (Info.plist) ====="
+          plutil -p "$APP_PATH/Info.plist" | grep -E 'CFBundleShortVersionString|CFBundleVersion' || true
+          echo "===== embedded.mobileprovision - Entitlements ====="
+          security cms -D -i "$APP_PATH/embedded.mobileprovision" > "$GATE_DIR/profile.plist"
+          /usr/libexec/PlistBuddy -c "Print :Entitlements" "$GATE_DIR/profile.plist" | tee "$GATE_DIR/profile-entitlements.txt"
+          echo "===== app binary entitlements (codesign) ====="
+          codesign -d --entitlements :- "$APP_PATH" 2>/dev/null | tee "$GATE_DIR/binary-entitlements.plist"
+          echo "===== GATE CHECK: aps-environment in BINARY entitlements ====="
+          if grep -A1 '<key>aps-environment</key>' "$GATE_DIR/binary-entitlements.plist" | grep -q '<string>production</string>'; then
+            echo "GATE PASS: binary entitlements contain aps-environment = production"
+          else
+            echo "GATE FAIL: aps-environment=production NOT found in the BINARY entitlements (profile evidence alone is not sufficient)"
+            exit 1
+          fi
       - name: Upload to App Store Connect
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
