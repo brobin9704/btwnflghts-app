@@ -1,33 +1,40 @@
 # Builds, signs and uploads the BtwnFlghts iOS app to App Store Connect.
-# The archive is built UNSIGNED and signing happens at export: automatic
-# signing at archive time tries to create an iOS Development provisioning
-# profile, which fails when the team has no registered devices ("Your team
-# has no devices from which to generate a provisioning profile" — run #1,
-# 2026-12-09). Export with signingStyle=automatic + -allowProvisioningUpdates
-# creates the App Store distribution certificate/profile instead, which
-# needs no devices. Signing uses an App Store Connect API key (Admin).
-# No .p12 or profile files needed.
+# The archive is built UNSIGNED and signing happens at export.
+#
+# Signing history: builds 1-10 used automatic signing at export
+# (signingStyle=automatic + -allowProvisioningUpdates), which creates the
+# App Store distribution certificate/profile on the fly and needs no
+# registered devices. Build 11's entitlement gate proved the automatic
+# export stamps a REDUCED entitlement set onto the app binary (no
+# aps-environment) even though the embedded profile carries it, and
+# build 12 proved the exported keychain holds ZERO signing identities,
+# so post-export re-signing is impossible.
+#
+# Build 13 therefore switches to deterministic MANUAL signing:
+#   * Our own Apple Distribution certificate (created via the ASC API,
+#     serial 2A76A079D3E1D58923DD67146A3750F6) is imported from a .p12
+#     secret into a temporary keychain before the archive step.
+#   * Our explicit App Store profile "BtwnFlghts App Store Manual"
+#     (created via the ASC API; its decoded Entitlements were verified
+#     to contain aps-environment=production) is FETCHED FROM THE ASC API
+#     at build time - never stored as a secret - and installed into the
+#     runner's Provisioning Profiles directories.
+#   * Export uses signingStyle=manual with that certificate (pinned by
+#     SHA-1 fingerprint) and that profile, and -allowProvisioningUpdates
+#     is REMOVED so Xcode cannot substitute a profile of its own.
+# The entitlement gate still runs between export and upload: if manual
+# export ever stamps reduced entitlements again, the run fails before
+# anything is uploaded.
 #
 # Required repository secrets:
-#   ASC_KEY_ID      e.g. 53QJ2R8YNQ
-#   ASC_ISSUER_ID   the issuer UUID from App Store Connect
-#   ASC_API_KEY_B64 base64 of the AuthKey_<id>.p8 file contents
+#   ASC_KEY_ID            e.g. 53QJ2R8YNQ
+#   ASC_ISSUER_ID         the issuer UUID from App Store Connect
+#   ASC_API_KEY_B64       base64 of the AuthKey_<id>.p8 file contents
+#   IOS_DIST_CERT_P12_B64 base64 of dist.p12 (our distribution cert + key)
+#   IOS_DIST_CERT_PASSWORD password for dist.p12
 #
 # The build number is the workflow run number, so every upload increases.
 #
-# The entitlement-gate step (added 2026-12-22 for build 11) inspects the
-# EXPORTED IPA before upload and fails the run if the app binary's own
-# entitlements lack aps-environment=production. Build 10's App Store
-# profile provably contained aps-environment, yet push registration
-# failed on-device; the binary blob is the link this gate verifies.
-#
-# Build 12 adds a re-sign step between export and the gate: build 11's
-# gate proved the exported BINARY is stamped with a reduced entitlement
-# set (no aps-environment) even though the embedded profile carries it.
-# The re-sign step stamps the profile's full Entitlements onto the app
-# with the distribution identity the automatic export left in the
-# keychain, then re-zips the IPA in place, so the gate verifies - and
-# the upload ships - the fixed artifact.
 name: iOS Release
 
 on:
@@ -54,6 +61,98 @@ jobs:
         run: |
           mkdir -p ~/.appstoreconnect/private_keys
           echo "$ASC_API_KEY_B64" | base64 --decode > ~/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8
+      - name: Import distribution certificate (manual signing)
+        env:
+          IOS_DIST_CERT_P12_B64: ${{ secrets.IOS_DIST_CERT_P12_B64 }}
+          IOS_DIST_CERT_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="$RUNNER_TEMP/manual-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+          echo "$IOS_DIST_CERT_P12_B64" | base64 --decode > "$RUNNER_TEMP/dist.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security default-keychain -s "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$RUNNER_TEMP/dist.p12" -P "$IOS_DIST_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          rm -f "$RUNNER_TEMP/dist.p12"
+          IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | grep 'Apple Distribution' | grep 'SR59T7YGT5' | head -n 1 | sed -E 's/^ *[0-9]+\) ([0-9A-Fa-f]{40}) .*/\1/' || true)
+          if [ -z "${IDENTITY:-}" ]; then
+            echo "FATAL: imported .p12 produced no 'Apple Distribution' identity for team SR59T7YGT5"
+            security find-identity -v -p codesigning "$KEYCHAIN_PATH" || true
+            exit 1
+          fi
+          echo "DIST_CERT_SHA1=$IDENTITY" >> "$GITHUB_ENV"
+          echo "Distribution identity imported, SHA-1: $IDENTITY"
+      - name: Fetch manual provisioning profile (ASC API)
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/fetch_profile.py" <<'FETCHPY'
+          import base64, json, os, subprocess, sys, time, urllib.request
+          KEY_ID = os.environ["ASC_KEY_ID"]
+          ISSUER_ID = os.environ["ASC_ISSUER_ID"]
+          KEY_PATH = os.path.expanduser(
+              "~/.appstoreconnect/private_keys/AuthKey_%s.p8" % KEY_ID)
+          BUNDLE_ID_RESOURCE = "UPUXQK8483"  # com.btwnflghts.app
+          PROFILE_NAME = "BtwnFlghts App Store Manual"
+          def b64(raw):
+              return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+          def make_token():
+              now = int(time.time())
+              header = {"alg": "ES256", "kid": KEY_ID, "typ": "JWT"}
+              payload = {"iss": ISSUER_ID, "iat": now, "exp": now + 900,
+                         "aud": "appstoreconnect-v1"}
+              msg = (b64(json.dumps(header, separators=(",", ":")).encode())
+                     + "." + b64(json.dumps(payload, separators=(",", ":")).encode()))
+              der = subprocess.run(["openssl", "dgst", "-sha256", "-sign", KEY_PATH],
+                                   input=msg.encode(), capture_output=True, check=True).stdout
+              i = 2 + (der[1] & 0x7F) if der[1] & 0x80 else 2
+              r_len = der[i + 1]
+              r = int.from_bytes(der[i + 2:i + 2 + r_len], "big")
+              j = i + 2 + r_len
+              s_len = der[j + 1]
+              s = int.from_bytes(der[j + 2:j + 2 + s_len], "big")
+              return msg + "." + b64(r.to_bytes(32, "big") + s.to_bytes(32, "big"))
+          url = ("https://api.appstoreconnect.apple.com/v1/bundleIds/%s/profiles"
+                 "?limit=200&fields[profiles]=name,profileState,profileType,uuid,profileContent"
+                 % BUNDLE_ID_RESOURCE)
+          req = urllib.request.Request(url, headers={"Authorization": "Bearer " + make_token()})
+          with urllib.request.urlopen(req, timeout=60) as resp:
+              data = json.load(resp)
+          matches = [p for p in data.get("data", [])
+                     if p["attributes"].get("name") == PROFILE_NAME
+                     and p["attributes"].get("profileType") == "IOS_APP_STORE"
+                     and p["attributes"].get("profileState") == "ACTIVE"]
+          if len(matches) != 1:
+              print("FATAL: expected exactly 1 ACTIVE IOS_APP_STORE profile named %r, found %d"
+                    % (PROFILE_NAME, len(matches)))
+              sys.exit(1)
+          attrs = matches[0]["attributes"]
+          content = base64.b64decode(attrs["profileContent"])
+          uuid = attrs["uuid"]
+          for dest_dir in ("~/Library/MobileDevice/Provisioning Profiles",
+                           "~/Library/Developer/Xcode/UserData/Provisioning Profiles"):
+              dest_dir = os.path.expanduser(dest_dir)
+              os.makedirs(dest_dir, exist_ok=True)
+              with open(os.path.join(dest_dir, uuid + ".mobileprovision"), "wb") as f:
+                  f.write(content)
+          print("Installed profile %r (UUID %s) from ASC API" % (PROFILE_NAME, uuid))
+          FETCHPY
+          python3 "$RUNNER_TEMP/fetch_profile.py"
+          PROFILE_FILE=$(ls ~/Library/MobileDevice/"Provisioning Profiles"/*.mobileprovision | head -n 1)
+          security cms -D -i "$PROFILE_FILE" > "$RUNNER_TEMP/manual-profile.plist"
+          echo "===== manual profile Entitlements (pre-flight) ====="
+          /usr/libexec/PlistBuddy -c "Print :Entitlements" "$RUNNER_TEMP/manual-profile.plist"
+          if /usr/libexec/PlistBuddy -c "Print :Entitlements:aps-environment" "$RUNNER_TEMP/manual-profile.plist" | grep -qx 'production'; then
+            echo "Pre-flight OK: fetched profile carries aps-environment = production"
+          else
+            echo "FATAL: fetched profile lacks aps-environment=production; refusing to build with it"
+            exit 1
+          fi
       - name: Archive (unsigned)
         run: |
           xcodebuild -project ios/App/App.xcodeproj -scheme App \
@@ -64,9 +163,6 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             archive
       - name: Export .ipa
-        env:
-          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
-          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
         run: |
           cat > "$RUNNER_TEMP/ExportOptions.plist" <<'PLIST'
           <?xml version="1.0" encoding="UTF-8"?>
@@ -78,7 +174,14 @@ jobs:
             <key>teamID</key>
             <string>SR59T7YGT5</string>
             <key>signingStyle</key>
-            <string>automatic</string>
+            <string>manual</string>
+            <key>signingCertificate</key>
+            <string>__DIST_CERT_SHA1__</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>com.btwnflghts.app</key>
+              <string>BtwnFlghts App Store Manual</string>
+            </dict>
             <key>stripSwiftSymbols</key>
             <true/>
             <key>manageAppVersionAndBuildNumber</key>
@@ -86,49 +189,12 @@ jobs:
           </dict>
           </plist>
           PLIST
+          sed -i '' "s/__DIST_CERT_SHA1__/${DIST_CERT_SHA1}/" "$RUNNER_TEMP/ExportOptions.plist"
+          grep -A1 '<key>signingCertificate</key>' "$RUNNER_TEMP/ExportOptions.plist"
           xcodebuild -exportArchive \
             -archivePath "$RUNNER_TEMP/App.xcarchive" \
             -exportPath "$RUNNER_TEMP/export" \
-            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
-            -allowProvisioningUpdates \
-            -authenticationKeyPath ~/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8 \
-            -authenticationKeyID "$ASC_KEY_ID" \
-            -authenticationKeyIssuerID "$ASC_ISSUER_ID"
-      - name: Re-sign app with the profile's full entitlements
-        run: |
-          set -euo pipefail
-          RESIGN_DIR="$RUNNER_TEMP/resign"
-          mkdir -p "$RESIGN_DIR/ipa"
-          unzip -q "$RUNNER_TEMP/export/App.ipa" -d "$RESIGN_DIR/ipa"
-          APP_PATH=$(echo "$RESIGN_DIR"/ipa/Payload/*.app)
-          echo "App bundle: $APP_PATH"
-          security cms -D -i "$APP_PATH/embedded.mobileprovision" > "$RESIGN_DIR/profile.plist"
-          python3 -c "import plistlib,sys; p=plistlib.load(open(sys.argv[1],'rb')); plistlib.dump(p['Entitlements'], open(sys.argv[2],'wb'))" "$RESIGN_DIR/profile.plist" "$RESIGN_DIR/entitlements.plist"
-          echo "===== extracted profile Entitlements ====="
-          /usr/libexec/PlistBuddy -c "Print" "$RESIGN_DIR/entitlements.plist"
-          if grep -A1 '<key>aps-environment</key>' "$RESIGN_DIR/entitlements.plist" | grep -q '<string>production</string>'; then
-            echo "Profile Entitlements carry aps-environment = production"
-          else
-            echo "FATAL: embedded profile Entitlements lack aps-environment=production; nothing safe to re-sign with"
-            exit 1
-          fi
-          IDENTITY=$(security find-identity -v -p codesigning | grep 'Apple Distribution' | grep 'SR59T7YGT5' | head -n 1 | sed -E 's/^ *[0-9]+\) ([0-9A-Fa-f]{40}) .*/\1/' || true)
-          if [ -z "${IDENTITY:-}" ]; then
-            echo "FATAL: no 'Apple Distribution' identity for team SR59T7YGT5 in the keychain."
-            echo "The automatic export left no usable identity to re-sign with;"
-            echo "fall back to full manual signing (stored cert + profile) instead."
-            echo "===== identities actually present ====="
-            security find-identity -v -p codesigning || true
-            exit 1
-          fi
-          echo "Re-signing identity (SHA-1): $IDENTITY"
-          codesign -f --deep -s "$IDENTITY" --entitlements "$RESIGN_DIR/entitlements.plist" --timestamp=none "$APP_PATH"
-          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
-          echo "===== app binary entitlements after re-sign ====="
-          codesign -d --entitlements :- "$APP_PATH" 2>/dev/null | tee "$RESIGN_DIR/binary-entitlements-after.plist"
-          rm -f "$RUNNER_TEMP/export/App.ipa"
-          (cd "$RESIGN_DIR/ipa" && zip -qry "$RUNNER_TEMP/export/App.ipa" Payload)
-          echo "Re-signed IPA written back to $RUNNER_TEMP/export/App.ipa"
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist"
       - name: Verify aps-environment in exported IPA (entitlement gate)
         run: |
           set -euo pipefail
