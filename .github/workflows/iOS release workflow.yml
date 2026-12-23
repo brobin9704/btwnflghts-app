@@ -11,7 +11,17 @@
 # so post-export re-signing is impossible.
 #
 # Build 13 switched to deterministic MANUAL signing; build 16 loads
-# the cert from the encrypted repo file (see below):
+# the cert from the encrypted repo file (see below). Build 16 then
+# proved manual export STILL stamps the reduced entitlement set onto
+# the binary: because the archive is built unsigned, export has no
+# project entitlements to preserve, so it synthesizes the minimal set
+# (application-identifier, team-identifier, get-task-allow,
+# beta-reports-active) in both automatic and manual modes. Build 17
+# therefore adds a re-sign step after export - the step build 12
+# designed but could not run (Apple's export left no identity behind):
+# our imported identity persists in the job keychain, so the exported
+# app is re-signed with the profile's FULL Entitlements before the
+# gate inspects it.
 #   * Our own Apple Distribution certificate (created via the ASC API,
 #     serial 2A76A079D3E1D58923DD67146A3750F6, SHA-1 fingerprint
 #     71344E621D26879EB4BDB3671F4D04CEEE230B07) travels as an AES-256
@@ -208,6 +218,32 @@ jobs:
             -archivePath "$RUNNER_TEMP/App.xcarchive" \
             -exportPath "$RUNNER_TEMP/export" \
             -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist"
+      - name: Re-sign app with the profile's full entitlements
+        run: |
+          set -euo pipefail
+          RESIGN_DIR="$RUNNER_TEMP/resign"
+          mkdir -p "$RESIGN_DIR/ipa"
+          unzip -q "$RUNNER_TEMP/export/App.ipa" -d "$RESIGN_DIR/ipa"
+          APP_PATH=$(echo "$RESIGN_DIR"/ipa/Payload/*.app)
+          echo "App bundle: $APP_PATH"
+          security cms -D -i "$APP_PATH/embedded.mobileprovision" > "$RESIGN_DIR/profile.plist"
+          python3 -c "import plistlib,sys; p=plistlib.load(open(sys.argv[1],'rb')); plistlib.dump(p['Entitlements'], open(sys.argv[2],'wb'))" "$RESIGN_DIR/profile.plist" "$RESIGN_DIR/entitlements.plist"
+          echo "===== extracted profile Entitlements ====="
+          /usr/libexec/PlistBuddy -c "Print" "$RESIGN_DIR/entitlements.plist"
+          if grep -A1 '<key>aps-environment</key>' "$RESIGN_DIR/entitlements.plist" | grep -q '<string>production</string>'; then
+            echo "Profile Entitlements carry aps-environment = production"
+          else
+            echo "FATAL: embedded profile Entitlements lack aps-environment=production; nothing safe to re-sign with"
+            exit 1
+          fi
+          echo "Re-signing with imported distribution identity: $DIST_CERT_SHA1"
+          codesign -f --deep -s "$DIST_CERT_SHA1" --entitlements "$RESIGN_DIR/entitlements.plist" --timestamp=none "$APP_PATH"
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          echo "===== app binary entitlements after re-sign ====="
+          codesign -d --entitlements :- "$APP_PATH" 2>/dev/null
+          rm -f "$RUNNER_TEMP/export/App.ipa"
+          (cd "$RESIGN_DIR/ipa" && zip -qry "$RUNNER_TEMP/export/App.ipa" Payload)
+          echo "Re-signed IPA written back to $RUNNER_TEMP/export/App.ipa"
       - name: Verify aps-environment in exported IPA (entitlement gate)
         run: |
           set -euo pipefail
