@@ -20,6 +20,14 @@
 # entitlements lack aps-environment=production. Build 10's App Store
 # profile provably contained aps-environment, yet push registration
 # failed on-device; the binary blob is the link this gate verifies.
+#
+# Build 12 adds a re-sign step between export and the gate: build 11's
+# gate proved the exported BINARY is stamped with a reduced entitlement
+# set (no aps-environment) even though the embedded profile carries it.
+# The re-sign step stamps the profile's full Entitlements onto the app
+# with the distribution identity the automatic export left in the
+# keychain, then re-zips the IPA in place, so the gate verifies - and
+# the upload ships - the fixed artifact.
 name: iOS Release
 
 on:
@@ -86,6 +94,41 @@ jobs:
             -authenticationKeyPath ~/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8 \
             -authenticationKeyID "$ASC_KEY_ID" \
             -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+      - name: Re-sign app with the profile's full entitlements
+        run: |
+          set -euo pipefail
+          RESIGN_DIR="$RUNNER_TEMP/resign"
+          mkdir -p "$RESIGN_DIR/ipa"
+          unzip -q "$RUNNER_TEMP/export/App.ipa" -d "$RESIGN_DIR/ipa"
+          APP_PATH=$(echo "$RESIGN_DIR"/ipa/Payload/*.app)
+          echo "App bundle: $APP_PATH"
+          security cms -D -i "$APP_PATH/embedded.mobileprovision" > "$RESIGN_DIR/profile.plist"
+          python3 -c "import plistlib,sys; p=plistlib.load(open(sys.argv[1],'rb')); plistlib.dump(p['Entitlements'], open(sys.argv[2],'wb'))" "$RESIGN_DIR/profile.plist" "$RESIGN_DIR/entitlements.plist"
+          echo "===== extracted profile Entitlements ====="
+          /usr/libexec/PlistBuddy -c "Print" "$RESIGN_DIR/entitlements.plist"
+          if grep -A1 '<key>aps-environment</key>' "$RESIGN_DIR/entitlements.plist" | grep -q '<string>production</string>'; then
+            echo "Profile Entitlements carry aps-environment = production"
+          else
+            echo "FATAL: embedded profile Entitlements lack aps-environment=production; nothing safe to re-sign with"
+            exit 1
+          fi
+          IDENTITY=$(security find-identity -v -p codesigning | grep 'Apple Distribution' | grep 'SR59T7YGT5' | head -n 1 | sed -E 's/^ *[0-9]+\) ([0-9A-Fa-f]{40}) .*/\1/' || true)
+          if [ -z "${IDENTITY:-}" ]; then
+            echo "FATAL: no 'Apple Distribution' identity for team SR59T7YGT5 in the keychain."
+            echo "The automatic export left no usable identity to re-sign with;"
+            echo "fall back to full manual signing (stored cert + profile) instead."
+            echo "===== identities actually present ====="
+            security find-identity -v -p codesigning || true
+            exit 1
+          fi
+          echo "Re-signing identity (SHA-1): $IDENTITY"
+          codesign -f --deep -s "$IDENTITY" --entitlements "$RESIGN_DIR/entitlements.plist" --timestamp=none "$APP_PATH"
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          echo "===== app binary entitlements after re-sign ====="
+          codesign -d --entitlements :- "$APP_PATH" 2>/dev/null | tee "$RESIGN_DIR/binary-entitlements-after.plist"
+          rm -f "$RUNNER_TEMP/export/App.ipa"
+          (cd "$RESIGN_DIR/ipa" && zip -qry "$RUNNER_TEMP/export/App.ipa" Payload)
+          echo "Re-signed IPA written back to $RUNNER_TEMP/export/App.ipa"
       - name: Verify aps-environment in exported IPA (entitlement gate)
         run: |
           set -euo pipefail
