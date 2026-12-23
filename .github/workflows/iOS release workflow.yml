@@ -1,5 +1,6 @@
 # Builds, signs and uploads the BtwnFlghts iOS app to App Store Connect.
 # The archive is built UNSIGNED and signing happens at export.
+#
 # Signing history: builds 1-10 used automatic signing at export
 # (signingStyle=automatic + -allowProvisioningUpdates), which creates the
 # App Store distribution certificate/profile on the fly and needs no
@@ -8,10 +9,18 @@
 # aps-environment) even though the embedded profile carries it, and
 # build 12 proved the exported keychain holds ZERO signing identities,
 # so post-export re-signing is impossible.
-# Build 13 therefore switches to deterministic MANUAL signing:
+#
+# Build 13 switched to deterministic MANUAL signing; build 16 loads
+# the cert from the encrypted repo file (see below):
 #   * Our own Apple Distribution certificate (created via the ASC API,
-#     serial 2A76A079D3E1D58923DD67146A3750F6) is imported from a .p12
-#     secret into a temporary keychain before the archive step.
+#     serial 2A76A079D3E1D58923DD67146A3750F6, SHA-1 fingerprint
+#     71344E621D26879EB4BDB3671F4D04CEEE230B07) travels as an AES-256
+#     encrypted file committed to this repo (signing/dist.p12.enc.b64,
+#     the same pattern as the base64 asset files): the password lives
+#     only in the IOS_DIST_CERT_PASSWORD secret, the build decrypts it
+#     and verifies the .p12 fingerprint before importing it into a
+#     temporary keychain. (Builds 13-15 tried a base64 secret for the
+#     .p12; the value was corrupted in transit, so it was abandoned.)
 #   * Our explicit App Store profile "BtwnFlghts App Store Manual"
 #     (created via the ASC API; its decoded Entitlements were verified
 #     to contain aps-environment=production) is FETCHED FROM THE ASC API
@@ -23,52 +32,48 @@
 # The entitlement gate still runs between export and upload: if manual
 # export ever stamps reduced entitlements again, the run fails before
 # anything is uploaded.
+#
 # Required repository secrets:
 #   ASC_KEY_ID            e.g. 53QJ2R8YNQ
 #   ASC_ISSUER_ID         the issuer UUID from App Store Connect
 #   ASC_API_KEY_B64       base64 of the AuthKey_<id>.p8 file contents
-#   IOS_DIST_CERT_P12_B64 base64 of dist.p12 (our distribution cert + key)
-#   IOS_DIST_CERT_PASSWORD password for dist.p12
+#   IOS_DIST_CERT_PASSWORD password for dist.p12 / its AES-256 wrapper
+#
 # The build number is the workflow run number, so every upload increases.
-
+#
 name: iOS Release
 
 on:
   workflow_dispatch:
 
-permissions:
-  contents: read
-
 jobs:
-  build:
-    name: Build & upload iOS release (build ${{ github.run_number }})
-    runs-on: macos-26
-    env:
-      APP_NAME: BtwnFlghts
-      SCHEME: BtwnFlghts
-      BUNDLE_ID: com.btwnflghts.app
-      TEAM_ID: 7T7Y2P36QV
-      ASC_API_KEY_ID: ${{ secrets.ASC_KEY_ID }}
-      ASC_API_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
-      ASC_API_KEY_B64: ${{ secrets.ASC_API_KEY_B64 }}
-      IOS_DIST_CERT_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
+  release:
+    name: Build, sign and upload
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Select Xcode 26.2
-        run: sudo xcode-select -s /Applications/Xcode_26.2.app
-
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Restore app icons/splashes
+        run: sh scripts/restore-assets.sh
+      - run: npx cap sync ios
+      - name: Write App Store Connect API key
+        env:
+          ASC_API_KEY_B64: ${{ secrets.ASC_API_KEY_B64 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+        run: |
+          mkdir -p ~/.appstoreconnect/private_keys
+          echo "$ASC_API_KEY_B64" | base64 --decode > ~/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8
       - name: Import distribution certificate (manual signing)
         env:
-          IOS_DIST_CERT_P12_B64: ${{ secrets.IOS_DIST_CERT_P12_B64 }}
           IOS_DIST_CERT_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
-          KEYCHAIN_PASSWORD: ${{ secrets.IOS_DIST_CERT_PASSWORD }}
         run: |
           set -euo pipefail
-          KEYCHAIN="$RUNNER_TEMP/build.keychain"
-          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
-          security set-keychain-settings -lut 3600 "$KEYCHAIN"
-          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          KEYCHAIN_PATH="$RUNNER_TEMP/manual-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
           base64 --decode < signing/dist.p12.enc.b64 > "$RUNNER_TEMP/dist.p12.enc"
           openssl enc -aes-256-cbc -pbkdf2 -d -in "$RUNNER_TEMP/dist.p12.enc" -out "$RUNNER_TEMP/dist.p12" -pass env:IOS_DIST_CERT_PASSWORD
           rm -f "$RUNNER_TEMP/dist.p12.enc"
@@ -78,144 +83,160 @@ jobs:
             echo "FATAL: decrypted .p12 fingerprint mismatch (password secret or repo file is wrong)"
             exit 1
           fi
-          security import "$RUNNER_TEMP/dist.p12" -k "$KEYCHAIN" -P "$IOS_DIST_CERT_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security default-keychain -s "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$RUNNER_TEMP/dist.p12" -P "$IOS_DIST_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
           rm -f "$RUNNER_TEMP/dist.p12"
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
-          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
-          security default-keychain -s "$KEYCHAIN"
-          echo "Keychain identities:"
-          security find-identity -v -p codesigning "$KEYCHAIN"
-          DIST_SHA1=$(security find-identity -v -p codesigning "$KEYCHAIN" | grep -o '"[^"]*"' | head -1 | tr -d '"')
-          echo "Distribution identity imported, SHA-1: $DIST_SHA1"
-          if [ "$DIST_SHA1" != "2A76A079D3E1D58923DD67146A3750F6" ]; then
-            echo "FATAL: distribution certificate SHA-1 mismatch - expected 2A76A079D3E1D58923DD67146A3750F6"
+          IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | grep 'Apple Distribution' | grep 'SR59T7YGT5' | head -n 1 | sed -E 's/^ *[0-9]+\) ([0-9A-Fa-f]{40}) .*/\1/' || true)
+          if [ -z "${IDENTITY:-}" ]; then
+            echo "FATAL: imported .p12 produced no 'Apple Distribution' identity for team SR59T7YGT5"
+            security find-identity -v -p codesigning "$KEYCHAIN_PATH" || true
             exit 1
           fi
-
+          echo "DIST_CERT_SHA1=$IDENTITY" >> "$GITHUB_ENV"
+          echo "Distribution identity imported, SHA-1: $IDENTITY"
       - name: Fetch manual provisioning profile (ASC API)
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
         run: |
           set -euo pipefail
-          echo "$ASC_API_KEY_B64" | base64 --decode > "$RUNNER_TEMP/AuthKey.p8"
-          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
-          python3 - <<'PY'
-          import base64, json, os, sys, time, urllib.request, uuid
-          import jwt
-          key_id = os.environ["ASC_API_KEY_ID"]
-          issuer_id = os.environ["ASC_API_ISSUER_ID"]
-          with open(os.environ["RUNNER_TEMP"] + "/AuthKey.p8") as f:
-              private_key = f.read()
-          now = int(time.time())
-          token = jwt.encode(
-              {"iss": issuer_id, "iat": now, "exp": now + 20 * 60, "aud": "appstoreconnect-v1"},
-              private_key, algorithm="ES256", headers={"kid": key_id, "typ": "JWT"})
-          headers = {"Authorization": f"Bearer {token}"}
-          def api(url, method="GET", data=None):
-              req = urllib.request.Request(url, data=data, headers=headers, method=method)
-              with urllib.request.urlopen(req) as r:
-                  return json.load(r)
-          certs = api("https://api.appstoreconnect.apple.com/v1/certificates?filter[certificateType]=DISTRIBUTION&limit=200")
-          dist = [c for c in certs["data"] if c["id"] == "2C6G2F8TQ5"]
-          if not dist:
-              print("FATAL: distribution certificate 2C6G2F8TQ5 not found via ASC API")
+          cat > "$RUNNER_TEMP/fetch_profile.py" <<'FETCHPY'
+          import base64, json, os, subprocess, sys, time, urllib.request
+          KEY_ID = os.environ["ASC_KEY_ID"]
+          ISSUER_ID = os.environ["ASC_ISSUER_ID"]
+          KEY_PATH = os.path.expanduser(
+              "~/.appstoreconnect/private_keys/AuthKey_%s.p8" % KEY_ID)
+          BUNDLE_ID_RESOURCE = "UPUXQK8483"  # com.btwnflghts.app
+          PROFILE_NAME = "BtwnFlghts App Store Manual"
+          def b64(raw):
+              return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+          def make_token():
+              now = int(time.time())
+              header = {"alg": "ES256", "kid": KEY_ID, "typ": "JWT"}
+              payload = {"iss": ISSUER_ID, "iat": now, "exp": now + 900,
+                         "aud": "appstoreconnect-v1"}
+              msg = (b64(json.dumps(header, separators=(",", ":")).encode())
+                     + "." + b64(json.dumps(payload, separators=(",", ":")).encode()))
+              der = subprocess.run(["openssl", "dgst", "-sha256", "-sign", KEY_PATH],
+                                   input=msg.encode(), capture_output=True, check=True).stdout
+              i = 2 + (der[1] & 0x7F) if der[1] & 0x80 else 2
+              r_len = der[i + 1]
+              r = int.from_bytes(der[i + 2:i + 2 + r_len], "big")
+              j = i + 2 + r_len
+              s_len = der[j + 1]
+              s = int.from_bytes(der[j + 2:j + 2 + s_len], "big")
+              return msg + "." + b64(r.to_bytes(32, "big") + s.to_bytes(32, "big"))
+          url = ("https://api.appstoreconnect.apple.com/v1/bundleIds/%s/profiles"
+                 "?limit=200&fields[profiles]=name,profileState,profileType,uuid,profileContent"
+                 % BUNDLE_ID_RESOURCE)
+          req = urllib.request.Request(url, headers={"Authorization": "Bearer " + make_token()})
+          with urllib.request.urlopen(req, timeout=60) as resp:
+              data = json.load(resp)
+          matches = [p for p in data.get("data", [])
+                     if p["attributes"].get("name") == PROFILE_NAME
+                     and p["attributes"].get("profileType") == "IOS_APP_STORE"
+                     and p["attributes"].get("profileState") == "ACTIVE"]
+          if len(matches) != 1:
+              print("FATAL: expected exactly 1 ACTIVE IOS_APP_STORE profile named %r, found %d"
+                    % (PROFILE_NAME, len(matches)))
               sys.exit(1)
-          profiles = api("https://api.appstoreconnect.apple.com/v1/profiles?filter[profileType]=IOS_APP_STORE&limit=200")
-          prof = [p for p in profiles["data"] if p["attributes"]["name"] == "BtwnFlghts App Store Manual"]
-          if not prof:
-              print("FATAL: profile 'BtwnFlghts App Store Manual' not found via ASC API")
-              sys.exit(1)
-          prof = prof[0]
-          print(f"Profile: {prof['attributes']['name']} uuid={prof['attributes']['uuid']} id={prof['id']}")
-          profile_id = prof["id"]
-          cert_ids = api(f"https://api.appstoreconnect.apple.com/v1/profiles/{profile_id}/certificates")
-          cert_ids = [c["id"] for c in cert_ids["data"]]
-          print(f"Profile certificates: {cert_ids}")
-          if "2C6G2F8TQ5" not in cert_ids:
-              print("FATAL: profile does not contain distribution certificate 2C6G2F8TQ5")
-              sys.exit(1)
-          bundle_ids = api(f"https://api.appstoreconnect.apple.com/v1/profiles/{profile_id}/bundleId")
-          bundle_id = bundle_ids["data"]["attributes"]["identifier"]
-          print(f"Profile bundle ID: {bundle_id}")
-          if bundle_id != "com.btwnflghts.app":
-              print("FATAL: profile bundle ID mismatch")
-              sys.exit(1)
-          data = api(f"https://api.appstoreconnect.apple.com/v1/profiles/{profile_id}", method="GET")
-          content_b64 = data["data"]["attributes"]["profileContent"]
-          content = base64.b64decode(content_b64)
-          dest = os.path.expanduser("~/Library/MobileDevice/Provisioning Profiles/BtwnFlghts_App_Store_Manual.mobileprovision")
-          with open(dest, "wb") as f:
-              f.write(content)
-          print(f"Installed profile: {dest}")
-          print(f"Pre-flight OK: profile '{prof['attributes']['name']}' uuid={prof['attributes']['uuid']} bundleId={bundle_id} cert=2C6G2F8TQ5")
-          PY
-
-      - name: Build unsigned archive
+          attrs = matches[0]["attributes"]
+          content = base64.b64decode(attrs["profileContent"])
+          uuid = attrs["uuid"]
+          for dest_dir in ("~/Library/MobileDevice/Provisioning Profiles",
+                           "~/Library/Developer/Xcode/UserData/Provisioning Profiles"):
+              dest_dir = os.path.expanduser(dest_dir)
+              os.makedirs(dest_dir, exist_ok=True)
+              with open(os.path.join(dest_dir, uuid + ".mobileprovision"), "wb") as f:
+                  f.write(content)
+          print("Installed profile %r (UUID %s) from ASC API" % (PROFILE_NAME, uuid))
+          FETCHPY
+          python3 "$RUNNER_TEMP/fetch_profile.py"
+          PROFILE_FILE=$(ls ~/Library/MobileDevice/"Provisioning Profiles"/*.mobileprovision | head -n 1)
+          security cms -D -i "$PROFILE_FILE" > "$RUNNER_TEMP/manual-profile.plist"
+          echo "===== manual profile Entitlements (pre-flight) ====="
+          /usr/libexec/PlistBuddy -c "Print :Entitlements" "$RUNNER_TEMP/manual-profile.plist"
+          if /usr/libexec/PlistBuddy -c "Print :Entitlements:aps-environment" "$RUNNER_TEMP/manual-profile.plist" | grep -qx 'production'; then
+            echo "Pre-flight OK: fetched profile carries aps-environment = production"
+          else
+            echo "FATAL: fetched profile lacks aps-environment=production; refusing to build with it"
+            exit 1
+          fi
+      - name: Archive (unsigned)
         run: |
-          set -euo pipefail
-          xcodebuild -project "$APP_NAME.xcodeproj" \
-            -scheme "$SCHEME" \
+          xcodebuild -project ios/App/App.xcodeproj -scheme App \
             -configuration Release \
             -destination 'generic/platform=iOS' \
-            -archivePath "$RUNNER_TEMP/$APP_NAME.xcarchive" \
-            -allowProvisioningUpdates \
-            CODE_SIGNING_ALLOWED=NO \
+            -archivePath "$RUNNER_TEMP/App.xcarchive" \
             CURRENT_PROJECT_VERSION=${{ github.run_number }} \
+            CODE_SIGNING_ALLOWED=NO \
             archive
-
-      - name: Export signed IPA (manual signing)
+      - name: Export .ipa
         run: |
-          set -euo pipefail
-          cat > "$RUNNER_TEMP/ExportOptions.plist" <<'EOF'
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<'PLIST'
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
           <dict>
-            <key>method</key><string>app-store-connect</string>
-            <key>signingStyle</key><string>manual</string>
-            <key>teamID</key><string>7T7Y2P36QV</string>
+            <key>method</key>
+            <string>app-store-connect</string>
+            <key>teamID</key>
+            <string>SR59T7YGT5</string>
+            <key>signingStyle</key>
+            <string>manual</string>
+            <key>signingCertificate</key>
+            <string>__DIST_CERT_SHA1__</string>
             <key>provisioningProfiles</key>
             <dict>
-              <key>com.btwnflghts.app</key><string>BtwnFlghts App Store Manual</string>
+              <key>com.btwnflghts.app</key>
+              <string>BtwnFlghts App Store Manual</string>
             </dict>
-            <key>signingCertificate</key><string>2A76A079D3E1D58923DD67146A3750F6</string>
-            <key>destination</key><string>export</string>
+            <key>stripSwiftSymbols</key>
+            <true/>
+            <key>manageAppVersionAndBuildNumber</key>
+            <false/>
           </dict>
           </plist>
-          EOF
+          PLIST
+          sed -i '' "s/__DIST_CERT_SHA1__/${DIST_CERT_SHA1}/" "$RUNNER_TEMP/ExportOptions.plist"
+          grep -A1 '<key>signingCertificate</key>' "$RUNNER_TEMP/ExportOptions.plist"
           xcodebuild -exportArchive \
-            -archivePath "$RUNNER_TEMP/$APP_NAME.xcarchive" \
-            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -archivePath "$RUNNER_TEMP/App.xcarchive" \
             -exportPath "$RUNNER_TEMP/export" \
-            -allowProvisioningUpdates
-          ls -la "$RUNNER_TEMP/export"
-
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist"
       - name: Verify aps-environment in exported IPA (entitlement gate)
         run: |
           set -euo pipefail
-          IPA=$(ls "$RUNNER_TEMP/export"/*.ipa | head -1)
-          echo "IPA: $IPA"
-          mkdir -p "$RUNNER_TEMP/ipa-check"
-          unzip -q -o "$IPA" -d "$RUNNER_TEMP/ipa-check"
-          APP=$(ls -d "$RUNNER_TEMP/ipa-check/Payload"/*.app | head -1)
-          echo "App: $APP"
-          codesign -d --entitlements :- "$APP" > "$RUNNER_TEMP/entitlements.plist" 2>/dev/null || true
-          cat "$RUNNER_TEMP/entitlements.plist"
-          echo "---"
-          APS=$(/usr/libexec/PlistBuddy -c "Print :aps-environment" "$RUNNER_TEMP/entitlements.plist" 2>/dev/null || echo MISSING)
-          echo "aps-environment: $APS"
-          if [ "$APS" = "production" ]; then
-            echo "GATE PASS: aps-environment=production in exported IPA (build ${{ github.run_number }})"
+          GATE_DIR="$RUNNER_TEMP/gate"
+          mkdir -p "$GATE_DIR"
+          unzip -q "$RUNNER_TEMP/export/App.ipa" -d "$GATE_DIR/ipa"
+          APP_PATH=$(echo "$GATE_DIR"/ipa/Payload/*.app)
+          echo "App bundle: $APP_PATH"
+          echo "===== Build identity (Info.plist) ====="
+          plutil -p "$APP_PATH/Info.plist" | grep -E 'CFBundleShortVersionString|CFBundleVersion' || true
+          echo "===== embedded.mobileprovision - Entitlements ====="
+          security cms -D -i "$APP_PATH/embedded.mobileprovision" > "$GATE_DIR/profile.plist"
+          /usr/libexec/PlistBuddy -c "Print :Entitlements" "$GATE_DIR/profile.plist" | tee "$GATE_DIR/profile-entitlements.txt"
+          echo "===== app binary entitlements (codesign) ====="
+          codesign -d --entitlements :- "$APP_PATH" 2>/dev/null | tee "$GATE_DIR/binary-entitlements.plist"
+          echo "===== GATE CHECK: aps-environment in BINARY entitlements ====="
+          if grep -A1 '<key>aps-environment</key>' "$GATE_DIR/binary-entitlements.plist" | grep -q '<string>production</string>'; then
+            echo "GATE PASS: binary entitlements contain aps-environment = production"
           else
-            echo "GATE FAIL: aps-environment is '$APS', not production (build ${{ github.run_number }})"
+            echo "GATE FAIL: aps-environment=production NOT found in the BINARY entitlements (profile evidence alone is not sufficient)"
             exit 1
           fi
-          echo "Embedded profile entitlements:"
-          security cms -D -i "$APP/embedded.mobileprovision" > "$RUNNER_TEMP/profile.plist" 2>/dev/null
-          /usr/libexec/PlistBuddy -c "Print :Entitlements" "$RUNNER_TEMP/profile.plist" || true
-
       - name: Upload to App Store Connect
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
         run: |
-          set -euo pipefail
-          IPA=$(ls "$RUNNER_TEMP/export"/*.ipa | head -1)
-          xcrun altool --upload-app -f "$IPA" -t ios \
-            --apiKey "$ASC_API_KEY_ID" --apiIssuer "$ASC_API_ISSUER_ID" \
-            --apiKeyPath "$RUNNER_TEMP/AuthKey.p8"
+          xcrun altool --upload-app \
+            --file "$RUNNER_TEMP/export/App.ipa" \
+            --type ios \
+            --api-key "$ASC_KEY_ID" \
+            --api-issuer "$ASC_ISSUER_ID"
